@@ -15,8 +15,5 @@
         { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" }
       ]
     }
-  ],
-  "env": {
-    "VITE_API_BASE": "@api_base_url"
-  }
+  ]
 }
