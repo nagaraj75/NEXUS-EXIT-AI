@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { CONNECTORS, connectorView, getConnector, isEnabled } from './connectors.mjs';
+import { initPipelineTables, AgentPipeline, STAGE_DEFINITIONS, AGENT_DEFINITIONS } from './agents/agent-runtime.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,7 +58,7 @@ function verifyJwt(token) {
 // SQLite is the only store now; DATA_FILE is read solely for the one-time legacy import below.
 const DB_FILE =
   process.env.NEXUS_DB_FILE || join(dirname(fileURLToPath(import.meta.url)), 'data.db');
-let sqldb = null;
+export let sqldb = null;
 
 // Direct SQL writers — no in-memory cache. Each mutation does its own upsert(s).
 function upsertCase(c) {
@@ -232,6 +233,10 @@ function ensureTenantAssets(tenant) {
   sqldb.exec('CREATE INDEX IF NOT EXISTS idx_rehearsals_case ON rehearsals(case_id)');
   sqldb.exec('CREATE INDEX IF NOT EXISTS idx_deps_tenant_from ON dependencies(tenant, from_asset)');
   sqldb.exec('CREATE INDEX IF NOT EXISTS idx_deps_tenant_to ON dependencies(tenant, to_asset)');
+  
+  // Initialize pipeline tables
+  initPipelineTables();
+  
   const rows = (sql) => sqldb.prepare(sql).all();
   const total =
     sqldb.prepare('SELECT COUNT(*) n FROM cases').get().n +
@@ -1261,6 +1266,72 @@ const server = createServer(async (req, res) => {
       return json(res, 201, cert, reqId);
     }
     return problem(res, 405, 'Method not allowed', `${req.method} ${p}`, reqId);
+  }
+
+  // ============================================================
+  // AGENT PIPELINE ENDPOINTS
+  // ============================================================
+
+  // POST /api/v1/cases/:id/pipeline/run - Run next stage
+  const pipelineRunMatch = p.match(/^\/api\/v1\/cases\/([^/]+)\/pipeline\/run$/);
+  if (pipelineRunMatch && req.method === 'POST') {
+    const c = getCase(pipelineRunMatch[1], tenant);
+    if (!c) return problem(res, 404, 'Case not found', pipelineRunMatch[1], reqId);
+
+    const pipeline = new AgentPipeline(tenant, c.case_id);
+    await pipeline.initialize();
+
+    const result = await pipeline.runStage(pipeline.getCurrentStage().id, { case: c });
+    return json(res, 200, { ...result, pipelineStatus: pipeline.getPipelineStatus() }, reqId);
+  }
+
+  // POST /api/v1/cases/:id/pipeline/gate - Pass/fail human gate
+  const pipelineGateMatch = p.match(/^\/api\/v1\/cases\/([^/]+)\/pipeline\/gate$/);
+  if (pipelineGateMatch && req.method === 'POST') {
+    const c = getCase(pipelineGateMatch[1], tenant);
+    if (!c) return problem(res, 404, 'Case not found', pipelineGateMatch[1], reqId);
+
+    if (!body.approved && body.approved !== false) {
+      return problem(res, 400, 'Validation failed', 'approved (boolean) is required', reqId);
+    }
+
+    const pipeline = new AgentPipeline(tenant, c.case_id);
+    await pipeline.initialize();
+
+    const currentStage = pipeline.getCurrentStage();
+    if (!currentStage) {
+      return problem(res, 400, 'Bad request', 'Pipeline already complete', reqId);
+    }
+
+    const stageState = pipeline.stageStates.get(currentStage.id);
+    if (stageState.state !== 'AWAITING_GATE') {
+      return problem(res, 409, 'Conflict', `Stage not awaiting gate: ${stageState.state}`, reqId);
+    }
+
+    const result = await pipeline.passHumanGate(currentStage.id, body.approved, body.notes || '');
+    return json(res, 200, { ...result, pipelineStatus: pipeline.getPipelineStatus() }, reqId);
+  }
+
+  // GET /api/v1/cases/:id/pipeline/status - Get pipeline status
+  const pipelineStatusMatch = p.match(/^\/api\/v1\/cases\/([^/]+)\/pipeline\/status$/);
+  if (pipelineStatusMatch && req.method === 'GET') {
+    const c = getCase(pipelineStatusMatch[1], tenant);
+    if (!c) return problem(res, 404, 'Case not found', pipelineStatusMatch[1], reqId);
+
+    const pipeline = new AgentPipeline(tenant, c.case_id);
+    await pipeline.initialize();
+
+    return json(res, 200, pipeline.getPipelineStatus(), reqId);
+  }
+
+  // GET /api/v1/pipeline/stages - List all stages
+  if (p === '/api/v1/pipeline/stages' && req.method === 'GET') {
+    return json(res, 200, { stages: STAGE_DEFINITIONS }, reqId);
+  }
+
+  // GET /api/v1/pipeline/agents - List all agents
+  if (p === '/api/v1/pipeline/agents' && req.method === 'GET') {
+    return json(res, 200, { agents: AGENT_DEFINITIONS }, reqId);
   }
 
   if (p.startsWith('/api/v1/')) return problem(res, 404, 'Not found', p, reqId);
